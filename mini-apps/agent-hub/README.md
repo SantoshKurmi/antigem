@@ -17,3 +17,17 @@ server's port (AntiGem blocks the app's own local ports). The IDE server also
 exposes the same API under `/api/agents-hub/` for the app itself.
 
 Install the mini app: copy `mini-apps/agent-hub/` into `~/mini-apps/agent-hub/`.
+
+## Livesync (OpenCode → Antigravity)
+
+`scripts/livesync.py` mirrors new OpenCode turns into the paired Antigravity
+brain transcript so the AGY CLI can read them. It never writes `opencode.db`:
+partial assistant rows crash OpenCode's decoder (`SchemaError: Missing key
+"agent"`) and make the whole session unopenable. The other direction is the
+hub MCP tools (`chats_read agent=antigravity`).
+
+```bash
+python3 scripts/livesync.py            # mirror loop
+python3 scripts/livesync.py --repair   # delete leftover msg_sync_* stubs
+```
+
