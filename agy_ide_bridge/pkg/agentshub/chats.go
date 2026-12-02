@@ -361,7 +361,7 @@ func (m *Manager) ImportToOpenCode(agent, id, title string) (map[string]interfac
 		"type": "idle", "outcome": "succeeded",
 	})
 	payload["messages"] = ms
-	tmp := filepath.Join(m.root(), fmt.Sprintf("import-%d.json", nowMillis()))
+	tmp := filepath.Join(m.root(), fmt.Sprintf("import-%s.json", shortHash(id)))
 	if err := writeJSONFile(tmp, payload); err != nil {
 		return nil, err
 	}
