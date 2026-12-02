@@ -45,6 +45,8 @@ SUM = os.path.join(HOME, ".gemini/antigravity-cli/conversation_summaries.db")
 STATE = os.path.join(HOME, ".local/share/agent-hub/livesync.json")
 LOCK = os.path.join(HOME, ".local/share/agent-hub/livesync.lock")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
+CODEX_HOME = os.path.join(HOME, ".codex")
+CODEX_DB = os.path.join(CODEX_HOME, "state_5.sqlite")
 OC_BIN = "/data/user/0/ai.antigem/files/usr/bin/opencode"
 POLL = 2.0
 HUB_TAG = "opencode-livesync"
@@ -89,6 +91,9 @@ def load_state() -> dict:
     st.setdefault("claude", {})       # oc_id -> claude session id
     st.setdefault("claude_n", {})     # claude session id -> line count seen
     st.setdefault("oc_seq_cc", {})    # oc_id -> last seq mirrored into Claude
+    st.setdefault("codex", {})        # oc_id -> codex thread id
+    st.setdefault("codex_n", {})      # codex thread id -> rollout line count
+    st.setdefault("oc_seq_cx", {})    # oc_id -> last seq mirrored into Codex
     # rebuild reverse map; drop duplicate / broken pairs
     seen_agy, seen_oc = set(), set()
     for oc_id, agy_id in list(st["pairs"].items()):
@@ -1023,6 +1028,244 @@ def tag_agy_project(conv_id: str, title: str, step_count: int = 1) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# Codex (~/.codex/sessions/**/rollout-*.jsonl + state_5.sqlite threads)
+# ---------------------------------------------------------------------------
+
+def codex_sid(oc_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "agent-hub-codex/" + oc_id))
+
+
+def codex_rollout_path(thread_id: str, created_ms: int) -> str:
+    d = time.strftime("%Y/%m/%d", time.gmtime(created_ms / 1000))
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(created_ms / 1000))
+    path = os.path.join(CODEX_HOME, "sessions", d, f"rollout-{stamp}-{thread_id}.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def codex_insert_thread(thread_id: str, title: str, cwd: str, created_ms: int, rollout: str) -> None:
+    db = sqlite3.connect(CODEX_DB, timeout=5, isolation_level=None)
+    try:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("BEGIN IMMEDIATE")
+        exists = db.execute("SELECT 1 FROM threads WHERE id=?", (thread_id,)).fetchone()
+        if exists:
+            db.execute("ROLLBACK")
+            return
+        db.execute(
+            "INSERT INTO threads "
+            "(id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, "
+            " sandbox_policy, approval_mode, tokens_used, has_user_event, archived, cli_version, "
+            " first_user_message, memory_mode, model, preview, recency_at, recency_at_ms, "
+            " history_mode, is_pinned, originator, thread_source, created_at_ms, updated_at_ms) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                thread_id, rollout, created_ms // 1000, created_ms // 1000, "exec", "openai",
+                cwd, title, '{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"}]},"network":"restricted"}',
+                "never", 0, 1, 0, "0.172.0", title, "enabled", "gpt-6.2-sol",
+                title, created_ms // 1000, created_ms, "paginated", 0, "agent-hub", "user",
+                created_ms, created_ms,
+            ),
+        )
+        db.execute("COMMIT")
+    except Exception as e:
+        try:
+            db.execute("ROLLBACK")
+        except Exception:
+            pass
+        print("codex insert thread", e, flush=True)
+    finally:
+        db.close()
+
+
+def codex_append(path: str, role: str, text: str, created_ms: int) -> None:
+    # ordinal = current line count
+    n = 0
+    try:
+        with open(path) as f:
+            n = sum(1 for _ in f)
+    except FileNotFoundError:
+        n = 0
+    if role == "user":
+        payload = {
+            "type": "message",
+            "id": "msg_" + sha1(f"{path}{n}{text[:40]}")[:24],
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+    else:
+        payload = {
+            "type": "message",
+            "id": "msg_" + sha1(f"{path}{n}{text[:40]}")[:24],
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        }
+    rec = {
+        "timestamp": iso_ms(created_ms),
+        "ordinal": n,
+        "type": "response_item",
+        "payload": payload,
+        "hub": HUB_TAG,
+    }
+    with open(path, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def codex_seed(oc_id: str, title: str, cwd: str, msgs: list[dict]) -> str:
+    thread_id = codex_sid(oc_id)
+    created = (msgs[0].get("created") if msgs else None) or now_ms()
+    rollout = codex_rollout_path(thread_id, created)
+    if os.path.exists(rollout) and os.path.getsize(rollout) > 0:
+        return rollout
+    meta = {
+        "timestamp": iso_ms(created),
+        "ordinal": 0,
+        "type": "session_meta",
+        "payload": {
+            "account_scoped": True,
+            "session_id": thread_id,
+            "id": thread_id,
+            "timestamp": iso_ms(created),
+            "cwd": cwd,
+            "runtime_workspace_roots": [cwd],
+            "originator": "agent-hub",
+            "cli_version": "0.172.0",
+            "source": "exec",
+            "thread_source": "user",
+            "model_provider": "openai",
+            "hub": HUB_TAG,
+        },
+    }
+    with open(rollout, "w") as f:
+        f.write(json.dumps(meta) + "\n")
+        for i, m in enumerate(msgs):
+            role = m["role"]
+            text = m["text"]
+            payload = {
+                "type": "message",
+                "id": "msg_" + sha1(f"{rollout}{i}{text[:40]}")[:24],
+                "role": role,
+                "content": [
+                    {"type": "input_text" if role == "user" else "output_text", "text": text}
+                ],
+            }
+            rec = {
+                "timestamp": iso_ms(m.get("created") or created),
+                "ordinal": i + 1,
+                "type": "response_item",
+                "payload": payload,
+                "hub": HUB_TAG,
+            }
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    codex_insert_thread(thread_id, title or oc_id, cwd, created, rollout)
+    return rollout
+
+
+def codex_all_rollouts() -> list[str]:
+    out = []
+    root = os.path.join(CODEX_HOME, "sessions")
+    if not os.path.isdir(root):
+        return out
+    for r, _, files in os.walk(root):
+        for name in files:
+            if name.startswith("rollout-") and name.endswith(".jsonl"):
+                out.append(os.path.join(r, name))
+    return out
+
+
+def sync_codex(st: dict, sessions: list[tuple]) -> None:
+    session_by_id = {s[0]: s for s in sessions}
+
+    def cwd_of(sid: str) -> str:
+        db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+        row = db.execute("SELECT directory FROM session_v2 WHERE id=?", (sid,)).fetchone()
+        db.close()
+        return row[0] if row and row[0] else os.path.join(HOME, "projects", "dazzling-faraday")
+
+    for sid, title, updated, model in sessions:
+        cwd = cwd_of(sid)
+        thread_id = codex_sid(sid)
+        st["codex"][sid] = thread_id
+        existing = None
+        for p in codex_all_rollouts():
+            if thread_id in p:
+                existing = p
+                break
+        if not existing:
+            msgs = oc_after(sid, 0)
+            existing = codex_seed(sid, title, cwd, msgs)
+            st["codex_n"][thread_id] = 1 + len(msgs)
+            st["oc_seq_cx"][sid] = oc_max_seq(sid)
+            continue
+        last_cx = st["oc_seq_cx"].get(sid)
+        if last_cx is None:
+            st["oc_seq_cx"][sid] = oc_max_seq(sid)
+        elif not oc_busy(sid):
+            for m in oc_after(sid, last_cx):
+                codex_append(existing, m["role"], m["text"], m["created"])
+                st["oc_seq_cx"][sid] = m["seq"]
+
+    # Codex -> OpenCode
+    for path in codex_all_rollouts():
+        lines = []
+        try:
+            with open(path) as f:
+                for line in f:
+                    try:
+                        lines.append(json.loads(line))
+                    except Exception:
+                        pass
+        except FileNotFoundError:
+            continue
+        thread_id = None
+        for rec in lines:
+            pl = rec.get("payload") or {}
+            if rec.get("type") == "session_meta" and pl.get("session_id"):
+                thread_id = pl["session_id"]
+                break
+        if not thread_id:
+            continue
+        oc_id = next((oc for oc, c in st["codex"].items() if c == thread_id), None)
+        if not oc_id or oc_id not in session_by_id:
+            continue
+        n = len(lines)
+        seen = st["codex_n"].get(thread_id)
+        if seen is None:
+            st["codex_n"][thread_id] = n
+            continue
+        if n <= seen:
+            continue
+        model = oc_session_model(oc_id)
+        for rec in lines[seen:]:
+            if rec.get("hub") == HUB_TAG:
+                continue
+            if rec.get("type") != "response_item":
+                continue
+            pl = rec.get("payload") or {}
+            if pl.get("type") != "message":
+                continue
+            role = pl.get("role")
+            content = pl.get("content") or []
+            text = ""
+            if isinstance(content, list):
+                parts = []
+                for x in content:
+                    if isinstance(x, dict) and x.get("type") in ("input_text", "output_text", "text"):
+                        parts.append(x.get("text") or "")
+                text = "\n".join(parts)
+            elif isinstance(content, str):
+                text = content
+            text = (text or "").strip()
+            if not text:
+                continue
+            if role == "user":
+                oc_append(oc_id, "user", clean(text), parse_iso_ms(rec.get("timestamp")), model)
+            elif role == "assistant":
+                oc_append(oc_id, "assistant", text, parse_iso_ms(rec.get("timestamp")), model)
+        st["codex_n"][thread_id] = n
+
+
 def sync_pair(st: dict, oc_id: str, agy_id: str) -> None:
     path = agy_path(agy_id)
     if not os.path.exists(path):
@@ -1112,6 +1355,10 @@ def loop() -> None:
                 sync_claude(st, sessions)
             except Exception as e:
                 print("claude sync error", e, flush=True)
+            try:
+                sync_codex(st, sessions)
+            except Exception as e:
+                print("codex sync error", e, flush=True)
             save_state(st)
         except Exception as e:
             import traceback

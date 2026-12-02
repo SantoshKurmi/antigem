@@ -20,9 +20,11 @@ exposes the same API under `/api/agents-hub/` for the app itself.
 
 Install the mini app: copy `mini-apps/agent-hub/` into `~/mini-apps/agent-hub/`.
 
-## Livesync (OpenCode ↔ Antigravity ↔ Claude Code)
+## Livesync (OpenCode ↔ Antigravity ↔ Claude Code ↔ Codex)
 
-`scripts/livesync.py` keeps the same chats in step across agents.
+`scripts/livesync.py` keeps the same chats in step across agents. Jarvis has
+no store of its own — it rides the agent chats (AGY by default), so it sees
+the same linked history.
 
 - **OpenCode → Antigravity**: new user/assistant text is appended to
   `brain/<id>/.system_generated/logs/transcript.jsonl`. Brains are attached to
@@ -34,12 +36,14 @@ Install the mini app: copy `mini-apps/agent-hub/` into `~/mini-apps/agent-hub/`.
   (`SchemaError: Missing key "agent"`) and make the whole session unopenable.
 - **OpenCode ↔ Claude Code**: each OpenCode session is mirrored to
   `~/.claude/projects/<cwd>/<uuid>.jsonl` and watched both ways.
+- **OpenCode ↔ Codex**: each OpenCode session is mirrored to a Codex rollout
+  (`~/.codex/sessions/**/rollout-*.jsonl`) and watched both ways.
 
 Loop guard: AGY/Claude lines tagged `"hub": "opencode-livesync"` never echo
 back; OpenCode messages with id `msg_hub_*` never re-mirror.
 
-New OpenCode sessions get an AGY brain and a Claude transcript on the next
-poll. Unpaired original Antigravity chats are **not** imported automatically —
+New OpenCode sessions get an AGY brain, a Claude transcript and a Codex
+rollout on the next poll. Unpaired original Antigravity chats are **not** imported automatically —
 use the hub mini app / MCP, or `--import-aggy`. Codex is not required; if it
 is installed later, the hub already mirrors providers to it.
 
