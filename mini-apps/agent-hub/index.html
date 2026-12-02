@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Hub</title>
+  <link rel="stylesheet" href="/_antigem/ui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="ag-page" id="app">
+    <header class="ag-appbar">
+      <h1 class="ag-appbar-title">Agent Hub</h1>
+      <div class="hub-status" id="hub-status" title="Hub">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text">connecting…</span>
+      </div>
+    </header>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-tab="chats">Chats</button>
+      <button class="tab" data-tab="shared">Shared</button>
+      <button class="tab" data-tab="providers">Providers</button>
+    </nav>
+
+    <!-- CHATS -->
+    <section class="pane active" id="pane-chats">
+      <div class="toolbar">
+        <div class="chips" id="agent-chips">
+          <button class="chip active" data-agent="all">All</button>
+          <button class="chip" data-agent="opencode">OpenCode</button>
+          <button class="chip" data-agent="antigravity">Antigravity</button>
+          <button class="chip" data-agent="claude">Claude</button>
+          <button class="chip" data-agent="shared">Shared</button>
+        </div>
+        <input class="ag-input search" id="chat-search" type="search" placeholder="Search chats" autocomplete="off">
+      </div>
+      <div class="list" id="chat-list" aria-live="polite"></div>
+      <div class="empty hidden" id="chats-empty">No chats here yet.</div>
+    </section>
+
+    <!-- SHARED -->
+    <section class="pane" id="pane-shared">
+      <div class="toolbar">
+        <button class="ag-btn ag-btn-filled" id="new-shared">New shared thread</button>
+        <span class="ag-caption ag-muted">OpenCode and Antigravity can both post here.</span>
+      </div>
+      <div class="list" id="shared-list"></div>
+      <div class="empty hidden" id="shared-empty">No shared threads yet.</div>
+    </section>
+
+    <!-- PROVIDERS -->
+    <section class="pane" id="pane-providers">
+      <div class="toolbar">
+        <button class="ag-btn ag-btn-filled" id="add-provider">Add provider</button>
+        <button class="ag-btn ag-btn-tonal" id="sync-providers">Sync all agents</button>
+      </div>
+      <p class="ag-caption ag-muted pad">
+        A provider added here is written to OpenCode, Codex and (for Anthropic endpoints) Claude Code.
+        A custom provider added in one agent is absorbed on the next sync.
+      </p>
+      <div class="list" id="provider-list"></div>
+      <div class="empty hidden" id="providers-empty">No custom providers yet.</div>
+    </section>
+
+    <!-- TRANSCRIPT SHEET -->
+    <div class="sheet hidden" id="sheet">
+      <div class="sheet-bar">
+        <button class="icon-btn" id="sheet-back" aria-label="Back">←</button>
+        <div class="sheet-title" id="sheet-title">Chat</div>
+        <button class="icon-btn" id="sheet-menu" aria-label="More">⋯</button>
+      </div>
+      <div class="sheet-sub" id="sheet-sub"></div>
+      <div class="transcript" id="transcript"></div>
+      <div class="composer hidden" id="composer">
+        <textarea class="ag-input" id="composer-input" rows="2" placeholder="Post to this shared thread…"></textarea>
+        <button class="ag-btn ag-btn-filled" id="composer-send">Send</button>
+      </div>
+    </div>
+
+    <!-- ADD PROVIDER SHEET -->
+    <div class="sheet hidden" id="prov-sheet">
+      <div class="sheet-bar">
+        <button class="icon-btn" id="prov-back" aria-label="Back">←</button>
+        <div class="sheet-title">Custom provider</div>
+        <span class="icon-btn"></span>
+      </div>
+      <div class="form">
+        <label class="field">
+          <span>ID</span>
+          <input class="ag-input" id="p-id" placeholder="acme" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Name</span>
+          <input class="ag-input" id="p-name" placeholder="Acme" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Kind</span>
+          <select class="ag-input" id="p-kind">
+            <option value="openai">OpenAI-compatible (chat/completions)</option>
+            <option value="anthropic">Anthropic-compatible (messages)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Base URL</span>
+          <input class="ag-input" id="p-url" placeholder="https://api.example.com/v1" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>API key</span>
+          <input class="ag-input" id="p-key" type="password" placeholder="sk-…" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Models (one per line, id or id | Name)</span>
+          <textarea class="ag-input" id="p-models" rows="4" placeholder="gpt-4o&#10;claude-sonnet-4 | Claude Sonnet 4"></textarea>
+        </label>
+        <label class="field row">
+          <input type="checkbox" id="p-primary">
+          <span>Use as Claude Code primary endpoint</span>
+        </label>
+        <button class="ag-btn ag-btn-filled" id="p-save">Save and sync</button>
+        <p class="ag-caption ag-muted">OpenAI endpoints go to OpenCode + Codex. Anthropic endpoints also go to Claude Code.</p>
+      </div>
+    </div>
+
+    <div class="toast hidden" id="toast"></div>
+  </div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

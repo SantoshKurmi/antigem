@@ -1,0 +1,12 @@
+{
+  "manifest_version": 1,
+  "id": "ai.antigem.agenthub",
+  "name": "Agent Hub",
+  "version": "1.0.0",
+  "description": "See and manage OpenCode, Antigravity, Claude and shared chats, and keep custom AI providers in sync",
+  "entry": "index.html",
+  "theme_color": "#6750A4",
+  "permissions": {
+    "localhost": true
+  }
+}

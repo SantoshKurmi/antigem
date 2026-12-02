@@ -27,6 +27,7 @@ import (
 	"gemini-server/pkg/codex"
 	"gemini-server/pkg/config"
 	"gemini-server/pkg/handlers"
+	"gemini-server/pkg/agentshub"
 	"gemini-server/pkg/hub"
 	"gemini-server/pkg/localllm"
 	"gemini-server/pkg/memory"
@@ -415,6 +416,16 @@ func main() {
 		mux.Handle("/api/codex/", codexMgr)
 	}
 
+	// Agent Hub: unified chats of OpenCode / Antigravity / Claude Code, shared cross-agent threads,
+	// and a provider mirror (a custom endpoint added in one agent is written to the others).
+	// Its own listener on 127.0.0.1:8795 is what mini apps reach; the IDE server's port is
+	// never reachable from a mini app. The store lives in ~/.antigem_bridge/agents-hub.
+	agentsHub := agentshub.New(cfg.HomeDir)
+	if err := agentsHub.Start(); err != nil {
+		fmt.Printf(" \033[33m[!] Agent Hub did not start:\033[0m %v\n", err)
+	}
+	mux.Handle("/api/agents-hub/", http.HandlerFunc(agentsHub.ServeHTTP))
+
 	// Project checkpoints: a hidden copy of the project before each chat message (any agent), restore with preview
 	mux.Handle("/api/checkpoints/", checkpoint.NewManager(cfg.HomeDir))
 
@@ -789,6 +800,9 @@ func main() {
 	}
 	if openCodeMgr != nil {
 		openCodeMgr.StopAll()
+	}
+	if agentsHub != nil {
+		agentsHub.Stop()
 	}
 	if codexMgr != nil {
 		codexMgr.StopAll()
