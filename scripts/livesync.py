@@ -1,93 +1,127 @@
 #!/usr/bin/env python3
-"""One-way live mirror of new OpenCode turns into the paired Antigravity brain.
+"""Two-way live sync of new chat turns between OpenCode and Antigravity.
 
-OpenCode -> AGY: new user/assistant text is appended to the paired brain
-transcript so the AGY CLI can read it.
+OpenCode -> AGY
+    New user/assistant text is appended to the paired Antigravity brain
+    transcript (`brain/<id>/.system_generated/logs/transcript.jsonl`).
+    Written lines are tagged `"hub": "opencode-livesync"`.
 
-AGY -> OpenCode: **never** written directly into opencode.db. Writing partial
-assistant rows (`{"time":...,"type":"assistant"}`) crashes OpenCode's decoder
-(Session.MessageDecodeError / SchemaError: Missing key "agent") and the whole
-session becomes unopenable. The other direction is the hub MCP tools
-(`chats_read agent=antigravity`) and the mini app.
+AGY -> OpenCode
+    New USER_INPUT / PLANNER_RESPONSE lines are appended to the paired
+    OpenCode session. Assistant rows are written in OpenCode's **full**
+    shape (`agent`, `model`, `content`, `snapshot`, `finish`, `tokens`).
+    Partial assistant rows crash OpenCode's decoder
+    (`Session.MessageDecodeError / SchemaError: Missing key "agent"`)
+    and make the whole session unopenable.
 
-Also repairs leftover `msg_sync_*` stubs from the old two-way writer.
+Loop guard
+    * AGY lines with `"hub"` set are never written back into OpenCode.
+    * OpenCode messages with id `msg_hub_*` are never written into AGY.
 
-  python3 livesync.py            # mirror loop
-  python3 livesync.py --repair   # delete msg_sync_* stubs, then exit
+Unpaired original AGY chats are **not** imported automatically. Use the hub
+mini app / MCP (`chats_import_to_opencode`) or `--import-aggy` for that, so a
+bad import cannot take the sync loop down.
+
+  python3 livesync.py                # two-way sync of already-paired chats
+  python3 livesync.py --import-aggy  # also import unpaired original AGY chats
+  python3 livesync.py --repair       # delete incomplete msg_sync_*/msg_hub_* rows, then exit
 """
+from __future__ import annotations
+
+import hashlib
 import json
 import os
+import re
 import sqlite3
+import subprocess
+import sys
 import time
 import uuid
-import hashlib
-import re
-import sys
 
 HOME = os.path.expanduser("~")
 OC_DB = os.path.join(HOME, ".local/share/opencode/opencode.db")
 BRAIN = os.path.join(HOME, ".gemini/antigravity-cli/brain")
 SUM = os.path.join(HOME, ".gemini/antigravity-cli/conversation_summaries.db")
 STATE = os.path.join(HOME, ".local/share/agent-hub/livesync.json")
-POLL = 3.0
+LOCK = os.path.join(HOME, ".local/share/agent-hub/livesync.lock")
+OC_BIN = "/data/user/0/ai.antigem/files/usr/bin/opencode"
+POLL = 2.0
+HUB_TAG = "opencode-livesync"
+SNAP_EMPTY = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+DEFAULT_PROJECT = "436c3ffa1c50b3cba369fe68ec227058458384d2"
+MODEL = {"id": "glm-5.3-flashx-legal", "providerID": "zai-coding-plan", "variant": "default"}
 
-antigem_re = re.compile(r"<antigem-expansion[^>]*>[\s\S]*?</antigem-expansion>")
-# lines we appended (skip on any future read-back)
-HUB_TAG = ',"hub":"opencode-livesync"'
+ANTIGEM = re.compile(r"<antigem-expansion[^>]*>[\s\S]*?</antigem-expansion>")
+USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 
 def clean(s: str) -> str:
-    return antigem_re.sub("", s or "").strip()
+    return ANTIGEM.sub("", s or "").strip()
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def now_iso(ms=None) -> str:
-    ms = ms or now_ms()
+def now_iso(ms: int | None = None) -> str:
+    ms = now_ms() if ms is None else ms
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
+
+
+def sha1(s: str) -> str:
+    return hashlib.sha1(s.encode()).hexdigest()
 
 
 def load_state() -> dict:
     try:
-        return json.load(open(STATE))
+        st = json.load(open(STATE))
     except Exception:
-        return {"pairs": {}, "oc_seq": {}, "agy_n": {}}
+        st = {}
+    st.setdefault("pairs", {})        # oc_id -> agy_id
+    st.setdefault("rev", {})          # agy_id -> oc_id
+    st.setdefault("oc_seq", {})       # oc_id -> last mirrored seq into AGY
+    st.setdefault("agy_n", {})        # agy_id -> last mirrored line count into OC
+    st.setdefault("imported", {})     # agy_id -> oc_id we imported
+    # rebuild reverse map; drop duplicate / broken pairs
+    seen_agy, seen_oc = set(), set()
+    for oc_id, agy_id in list(st["pairs"].items()):
+        if agy_id in seen_agy or oc_id in seen_oc:
+            st["pairs"].pop(oc_id, None)
+            continue
+        seen_agy.add(agy_id)
+        seen_oc.add(oc_id)
+        st["rev"][agy_id] = oc_id
+    return st
 
 
 def save_state(st: dict) -> None:
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
-    json.dump(st, open(tmp, "w"), indent=2)
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2)
     os.replace(tmp, STATE)
 
 
-def repair_opencode_stubs() -> int:
-    """Delete incomplete msg_sync_* rows that crash OpenCode's decoder.
+# ---------------------------------------------------------------------------
+# repair
+# ---------------------------------------------------------------------------
 
-    A valid assistant row must carry at least the `agent` key. Old livesync
-    wrote `{"time":...,"type":"assistant"}` which is enough to 500 every
-    /session/:id/message request.
-    """
-    if not os.path.exists(OC_DB):
-        return 0
-    db = sqlite3.connect(OC_DB, timeout=10)
-    db.execute("PRAGMA busy_timeout=10000")
+def repair_opencode_stubs() -> int:
+    """Delete assistant rows that OpenCode cannot decode, and hub stubs."""
     n = 0
-    # 1) any msg_sync_* leftover
+    db = sqlite3.connect(OC_DB, timeout=5)
+    db.execute("PRAGMA busy_timeout=5000")
     cur = db.execute(
         "DELETE FROM session_part WHERE message_id IN "
-        "(SELECT id FROM session_message WHERE id LIKE 'msg_sync_%')"
+        "(SELECT id FROM session_message WHERE id LIKE 'msg_sync_%' OR id LIKE 'msg_hub_%')"
     )
     n += cur.rowcount
-    cur = db.execute("DELETE FROM session_message WHERE id LIKE 'msg_sync_%'")
+    cur = db.execute(
+        "DELETE FROM session_message WHERE id LIKE 'msg_sync_%' OR id LIKE 'msg_hub_%'"
+    )
     n += cur.rowcount
-    # 2) any assistant row missing `agent` (belt and suspenders)
     bad = []
-    for mid, data in db.execute(
-        "SELECT id, data FROM session_message WHERE type='assistant'"
-    ):
+    for mid, data in db.execute("SELECT id, data FROM session_message WHERE type='assistant'"):
         try:
             j = json.loads(data or "")
         except Exception:
@@ -105,51 +139,19 @@ def repair_opencode_stubs() -> int:
     return n
 
 
+# ---------------------------------------------------------------------------
+# OpenCode
+# ---------------------------------------------------------------------------
+
 def oc_sessions() -> list[tuple]:
     db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
     db.execute("PRAGMA busy_timeout=2000")
     rows = db.execute(
-        "SELECT id, title, time_updated FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC"
+        "SELECT id, COALESCE(title,''), time_updated, COALESCE(model,'') "
+        "FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC"
     ).fetchall()
     db.close()
     return rows
-
-
-def oc_after(session_id: str, after_seq: int) -> list[dict]:
-    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
-    db.execute("PRAGMA busy_timeout=2000")
-    rows = db.execute(
-        "SELECT id, type, seq, time_created FROM session_message "
-        "WHERE session_id=? AND seq>? AND type IN ('user','assistant') ORDER BY seq",
-        (session_id, after_seq),
-    ).fetchall()
-    out = []
-    for mid, mtype, seq, tc in rows:
-        text = ""
-        if mtype == "user":
-            row = db.execute(
-                "SELECT data FROM session_message WHERE id=?", (mid,)
-            ).fetchone()
-            if row:
-                try:
-                    text = clean(json.loads(row[0]).get("text") or "")
-                except Exception:
-                    text = ""
-        else:
-            texts = []
-            for (pdata,) in db.execute(
-                "SELECT data FROM session_part WHERE message_id=? AND type='text' ORDER BY ordinal",
-                (mid,),
-            ):
-                try:
-                    texts.append(json.loads(pdata).get("text") or "")
-                except Exception:
-                    pass
-            text = "\n".join(texts)
-        if text:
-            out.append({"id": mid, "role": mtype, "text": text, "seq": seq, "created": tc})
-    db.close()
-    return out
 
 
 def oc_max_seq(session_id: str) -> int:
@@ -161,15 +163,221 @@ def oc_max_seq(session_id: str) -> int:
     return seq
 
 
+def oc_session_model(session_id: str) -> dict:
+    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+    row = db.execute("SELECT model FROM session_v2 WHERE id=?", (session_id,)).fetchone()
+    db.close()
+    if row and row[0]:
+        try:
+            m = json.loads(row[0])
+            if isinstance(m, dict) and m.get("id"):
+                m.setdefault("variant", "default")
+                m.setdefault("providerID", "zai-coding-plan")
+                return m
+        except Exception:
+            pass
+    return dict(MODEL)
+
+
+def oc_busy(session_id: str) -> bool:
+    """True if the session looks like it is still generating."""
+    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+    row = db.execute(
+        "SELECT time_updated, time_busy, time_idle FROM session_v2 WHERE id=?", (session_id,)
+    ).fetchone()
+    db.close()
+    if not row:
+        return False
+    updated, busy, idle = row
+    now = now_ms()
+    # busy recently, or updated in the last 4s with no idle stamp after it
+    if busy and now - busy < 30_000 and (not idle or idle < busy):
+        return True
+    if updated and now - updated < 4_000:
+        return True
+    return False
+
+
+def oc_after(session_id: str, after_seq: int) -> list[dict]:
+    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+    db.execute("PRAGMA busy_timeout=2000")
+    rows = db.execute(
+        "SELECT id, type, seq, time_created, data FROM session_message "
+        "WHERE session_id=? AND seq>? AND type IN ('user','assistant') ORDER BY seq",
+        (session_id, after_seq),
+    ).fetchall()
+    out = []
+    for mid, mtype, seq, tc, data in rows:
+        if mid.startswith("msg_hub_") or mid.startswith("msg_sync_"):
+            continue  # we wrote this from AGY; do not echo back
+        text = ""
+        if mtype == "user":
+            try:
+                text = clean((json.loads(data or "{}").get("text")) or "")
+            except Exception:
+                text = ""
+        else:
+            texts = []
+            for (pdata,) in db.execute(
+                "SELECT data FROM session_part WHERE message_id=? AND type='text' ORDER BY ordinal",
+                (mid,),
+            ):
+                try:
+                    texts.append(json.loads(pdata).get("text") or "")
+                except Exception:
+                    pass
+            text = "\n".join(t for t in texts if t)
+        if text:
+            out.append({"id": mid, "role": mtype, "text": text, "seq": seq, "created": tc})
+    db.close()
+    return out
+
+
+def oc_append(session_id: str, role: str, text: str, created_ms: int, model: dict | None = None) -> str | None:
+    """Append a complete, decodable message. Returns message id or None."""
+    created_ms = created_ms or now_ms()
+    mid = "msg_hub_" + sha1(f"{session_id}|{role}|{text[:120]}|{created_ms}")[:20]
+    db = sqlite3.connect(OC_DB, timeout=5, isolation_level=None)
+    try:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("BEGIN IMMEDIATE")
+        exists = db.execute("SELECT 1 FROM session_message WHERE id=?", (mid,)).fetchone()
+        if exists:
+            db.execute("ROLLBACK")
+            return mid
+        seq = db.execute(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM session_message WHERE session_id=?",
+            (session_id,),
+        ).fetchone()[0]
+        if role == "user":
+            data = json.dumps({"time": {"created": created_ms}, "text": text})
+            db.execute(
+                "INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (mid, session_id, "user", seq, created_ms, created_ms, data),
+            )
+        else:
+            mdl = model or oc_session_model(session_id)
+            snap = SNAP_EMPTY
+            row = db.execute(
+                "SELECT data FROM session_message WHERE session_id=? AND type='assistant' "
+                "ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row:
+                try:
+                    s = json.loads(row[0]).get("snapshot") or {}
+                    if s.get("start"):
+                        snap = s["start"]
+                except Exception:
+                    pass
+            data = json.dumps(
+                {
+                    "time": {
+                        "created": created_ms,
+                        "firstToken": created_ms,
+                        "streamed": created_ms,
+                        "completed": created_ms,
+                    },
+                    "agent": "build",
+                    "model": mdl,
+                    "content": [],
+                    "snapshot": {"start": snap, "end": snap, "files": []},
+                    "finish": "stop",
+                    "rawFinish": "stop",
+                    "cost": 0,
+                    "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                }
+            )
+            db.execute(
+                "INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (mid, session_id, "assistant", seq, created_ms, created_ms, data),
+            )
+            db.execute(
+                "INSERT INTO session_part (message_id,session_id,ordinal,type,call_id,time_created,time_updated,data) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    mid,
+                    session_id,
+                    0,
+                    "text",
+                    None,
+                    created_ms,
+                    created_ms,
+                    json.dumps({"type": "text", "text": text}, ensure_ascii=False),
+                ),
+            )
+        db.execute(
+            "UPDATE session_v2 SET time_updated=? WHERE id=?",
+            (created_ms, session_id),
+        )
+        db.execute("COMMIT")
+        return mid
+    except Exception:
+        try:
+            db.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        db.close()
+
+
+def oc_find_by_title(title: str) -> str | None:
+    if not title:
+        return None
+    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+    row = db.execute(
+        "SELECT id FROM session_v2 WHERE title=? AND time_archived IS NULL LIMIT 1", (title,)
+    ).fetchone()
+    db.close()
+    return row[0] if row else None
+
+
+def oc_session_exists(session_id: str) -> bool:
+    db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+    row = db.execute("SELECT 1 FROM session_v2 WHERE id=?", (session_id,)).fetchone()
+    db.close()
+    return bool(row)
+
+
+# ---------------------------------------------------------------------------
+# Antigravity brain
+# ---------------------------------------------------------------------------
+
 def agy_path(conv_id: str) -> str:
     return os.path.join(BRAIN, conv_id, ".system_generated/logs/transcript.jsonl")
 
 
-def agy_lines(conv_id: str) -> list[dict]:
-    path = agy_path(conv_id)
+def agy_title(conv_id: str) -> str:
+    t = os.path.join(BRAIN, conv_id, "custom_title.txt")
+    if os.path.exists(t):
+        try:
+            return open(t).read().strip()
+        except Exception:
+            pass
+    return ""
+
+
+def agy_brains() -> list[str]:
     out = []
     try:
-        with open(path) as f:
+        names = os.listdir(BRAIN)
+    except FileNotFoundError:
+        return out
+    for name in names:
+        if name.startswith(".") or name == "tempmediaStorage":
+            continue
+        if os.path.isfile(agy_path(name)):
+            out.append(name)
+    return out
+
+
+def agy_lines(conv_id: str) -> list[dict]:
+    out = []
+    try:
+        with open(agy_path(conv_id)) as f:
             for line in f:
                 try:
                     out.append(json.loads(line))
@@ -178,6 +386,16 @@ def agy_lines(conv_id: str) -> list[dict]:
     except FileNotFoundError:
         pass
     return out
+
+
+def agy_is_mirror(conv_id: str) -> bool:
+    """True if this brain was created/appended by livesync (not a native AGY chat)."""
+    lines = agy_lines(conv_id)
+    if not lines:
+        # empty stub created by us for a new OC session
+        return os.path.exists(os.path.join(BRAIN, conv_id, "scratch"))
+    hub = sum(1 for x in lines if x.get("hub") == HUB_TAG)
+    return hub > 0 and hub >= len(lines) // 2
 
 
 def agy_append(conv_id: str, role: str, text: str, created_ms: int) -> bool:
@@ -199,7 +417,7 @@ def agy_append(conv_id: str, role: str, text: str, created_ms: int) -> bool:
                 f"<USER_REQUEST>\n {text}\n</USER_REQUEST>\n"
                 f"<ADDITIONAL_METADATA>\nThe current local time is: {ts}.\n</ADDITIONAL_METADATA>"
             ),
-            "hub": "opencode-livesync",
+            "hub": HUB_TAG,
         }
     else:
         rec = {
@@ -209,15 +427,24 @@ def agy_append(conv_id: str, role: str, text: str, created_ms: int) -> bool:
             "status": "DONE",
             "created_at": ts,
             "content": text,
-            "hub": "opencode-livesync",
+            "hub": HUB_TAG,
         }
+    blob = json.dumps(rec, ensure_ascii=False) + "\n"
     with open(path, "a") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.write(blob)
+    full = os.path.join(BRAIN, conv_id, ".system_generated/logs/transcript_full.jsonl")
+    if os.path.exists(full):
+        with open(full, "a") as f:
+            f.write(blob)
     try:
         db = sqlite3.connect(SUM, timeout=3)
         db.execute(
-            "UPDATE conversation_summaries SET last_modified_time=? WHERE conversation_id=?",
-            (time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(created_ms / 1000)), conv_id),
+            "UPDATE conversation_summaries SET last_modified_time=?, step_count=? WHERE conversation_id=?",
+            (
+                time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(created_ms / 1000)),
+                idx + 1,
+                conv_id,
+            ),
         )
         db.commit()
         db.close()
@@ -227,10 +454,9 @@ def agy_append(conv_id: str, role: str, text: str, created_ms: int) -> bool:
 
 
 def ensure_brain(oc_id: str, title: str, msgs: list[dict]) -> str:
-    # already have a brain with this title?
-    for conv_id in os.listdir(BRAIN):
-        t = os.path.join(BRAIN, conv_id, "custom_title.txt")
-        if os.path.exists(t) and open(t).read().strip() == title:
+    """Find a brain with this title, or create one seeded with msgs."""
+    for conv_id in agy_brains():
+        if agy_title(conv_id) == title:
             return conv_id
     conv_id = str(uuid.uuid4())
     folder = os.path.join(BRAIN, conv_id)
@@ -253,7 +479,7 @@ def ensure_brain(oc_id: str, title: str, msgs: list[dict]) -> str:
                         "status": "DONE",
                         "created_at": ts,
                         "content": f"<USER_REQUEST>\n {text}\n</USER_REQUEST>",
-                        "hub": "opencode-livesync",
+                        "hub": HUB_TAG,
                     },
                     ensure_ascii=False,
                 )
@@ -268,7 +494,7 @@ def ensure_brain(oc_id: str, title: str, msgs: list[dict]) -> str:
                         "status": "DONE",
                         "created_at": ts,
                         "content": text,
-                        "hub": "opencode-livesync",
+                        "hub": HUB_TAG,
                     },
                     ensure_ascii=False,
                 )
@@ -280,8 +506,10 @@ def ensure_brain(oc_id: str, title: str, msgs: list[dict]) -> str:
         os.path.join(logs, "chunks", "transcript", "00000000.jsonl"),
         os.path.join(logs, "chunks", "transcript_full", "00000000.jsonl"),
     ):
-        open(dest, "w").write(blob)
-    open(os.path.join(folder, "custom_title.txt"), "w").write(title)
+        with open(dest, "w") as f:
+            f.write(blob)
+    with open(os.path.join(folder, "custom_title.txt"), "w") as f:
+        f.write(title)
     try:
         db = sqlite3.connect(SUM, timeout=3)
         db.execute(
@@ -322,50 +550,394 @@ def ensure_brain(oc_id: str, title: str, msgs: list[dict]) -> str:
     return conv_id
 
 
-def loop():
+# ---------------------------------------------------------------------------
+# Import an original AGY chat into OpenCode (once)
+# ---------------------------------------------------------------------------
+
+def import_agy_to_opencode(conv_id: str, title: str, msgs: list[dict]) -> str | None:
+    """Create an OpenCode session from an AGY transcript. Returns oc_id."""
+    oc_id = "ses_" + sha1(f"agy{conv_id}")[:24]
+    if oc_session_exists(oc_id):
+        return oc_id
+    try:
+        db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+        row = db.execute(
+            "SELECT project_id, directory FROM session_v2 ORDER BY time_created DESC LIMIT 1"
+        ).fetchone()
+        db.close()
+        project_id = row[0] if row else DEFAULT_PROJECT
+        directory = row[1] if row and row[1] else os.path.join(HOME, "projects", "dazzling-faraday")
+    except Exception:
+        project_id = DEFAULT_PROJECT
+        directory = os.path.join(HOME, "projects", "dazzling-faraday")
+
+    created = now_ms()
+    if msgs:
+        created = parse_iso_ms(msgs[0].get("created"))
+    payload = {
+        "info": {
+            "id": oc_id,
+            "projectID": project_id,
+            "model": MODEL,
+            "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "outcome": "succeeded",
+            "time": {"created": created, "updated": now_ms()},
+            "title": title or f"Antigravity {conv_id[:8]}",
+            "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            "location": {"directory": directory},
+        },
+        "messages": [],
+    }
+    t = created
+    for i, m in enumerate(msgs):
+        t += 1000
+        mid = f"msg_agy_{i}_" + sha1(f"{conv_id}{i}")[:16]
+        if m["role"] == "user":
+            payload["messages"].append(
+                {
+                    "id": mid,
+                    "time": {"created": t},
+                    "text": m["text"],
+                    "files": [],
+                    "type": "user",
+                }
+            )
+        else:
+            payload["messages"].append(
+                {
+                    "id": mid,
+                    "time": {"created": t, "firstToken": t, "streamed": t, "completed": t},
+                    "type": "assistant",
+                    "agent": "build",
+                    "model": MODEL,
+                    "content": [{"type": "text", "text": m["text"]}],
+                    "snapshot": {"start": SNAP_EMPTY, "end": SNAP_EMPTY, "files": []},
+                    "finish": "stop",
+                    "rawFinish": "stop",
+                    "cost": 0,
+                    "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                }
+            )
+    payload["messages"].append(
+        {
+            "id": f"msg_agy_idle_{conv_id[:8]}",
+            "time": {"created": t + 1000},
+            "type": "idle",
+            "outcome": "succeeded",
+        }
+    )
+    tmp = os.path.join(HOME, ".local/share/agent-hub", f"import-{conv_id}.json")
+    os.makedirs(os.path.dirname(tmp), exist_ok=True)
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+    try:
+        r = subprocess.run(
+            [OC_BIN, "api", "post", "/api/experimental/session/import", "--data", f"@{tmp}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        body = (r.stdout or "") + (r.stderr or "")
+        ok = r.returncode == 0 and "Unauthorized" not in body and "error" not in body.lower()
+        if not ok:
+            r2 = subprocess.run(
+                [OC_BIN, "session", "import", tmp],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            body2 = (r2.stdout or "") + (r2.stderr or "")
+            if r2.returncode == 0:
+                ok = True
+                body = body2
+        print(f"import {conv_id[:8]} -> {oc_id}: {'ok' if ok else body[:200]}", flush=True)
+        return oc_id if ok or oc_session_exists(oc_id) else None
+    except Exception as e:
+        print("import error", e, flush=True)
+        return None
+
+
+def agy_to_plain(lines: list[dict]) -> list[dict]:
+    out = []
+    for rec in lines:
+        typ = rec.get("type")
+        text = rec.get("content") or ""
+        if typ == "USER_INPUT":
+            m = USER_REQ.search(text)
+            text = m.group(1) if m else text
+            out.append({"role": "user", "text": clean(text), "created": rec.get("created_at")})
+        elif typ == "PLANNER_RESPONSE":
+            out.append({"role": "assistant", "text": (text or "").strip(), "created": rec.get("created_at")})
+    return [m for m in out if m["text"]]
+
+
+def parse_iso_ms(s) -> int:
+    if not s:
+        return now_ms()
+    if isinstance(s, (int, float)):
+        return int(s)
+    try:
+        from datetime import datetime, timezone
+
+        s2 = s.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s2)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return now_ms()
+
+
+# ---------------------------------------------------------------------------
+# pairing
+# ---------------------------------------------------------------------------
+
+def pair_new_items(st: dict) -> None:
+    """Pair OC sessions and AGY brains one-to-one; create a brain for new OC sessions."""
+    sessions = oc_sessions()
+    alive_oc = {s[0] for s in sessions}
+    alive_agy = set(agy_brains())
+
+    # drop pairs whose side disappeared
+    for oc_id in list(st["pairs"].keys()):
+        agy_id = st["pairs"][oc_id]
+        if oc_id not in alive_oc or agy_id not in alive_agy:
+            st["pairs"].pop(oc_id, None)
+            st["rev"].pop(agy_id, None)
+
+    used_agy = set(st["pairs"].values())
+    used_oc = set(st["pairs"].keys())
+
+    # pair remaining OC sessions by exact title to an unused brain
+    for sid, title, updated, model in sessions:
+        if sid in used_oc or not title:
+            continue
+        for conv_id in alive_agy:
+            if conv_id in used_agy:
+                continue
+            if agy_title(conv_id) == title:
+                st["pairs"][sid] = conv_id
+                st["rev"][conv_id] = sid
+                used_agy.add(conv_id)
+                used_oc.add(sid)
+                st["oc_seq"].setdefault(sid, oc_max_seq(sid))
+                st["agy_n"].setdefault(conv_id, len(agy_lines(conv_id)))
+                print(f"paired by title {sid[:16]} <-> {conv_id[:8]} ({title[:40]})", flush=True)
+                break
+
+    # new OC session -> create an AGY brain (never steal a paired brain)
+    for sid, title, updated, model in sessions:
+        if sid in used_oc:
+            continue
+        title = title or sid
+        msgs = oc_after(sid, max(0, oc_max_seq(sid) - 40))
+        conv_id = str(uuid.uuid4())
+        folder = os.path.join(BRAIN, conv_id)
+        logs = os.path.join(folder, ".system_generated", "logs")
+        os.makedirs(os.path.join(logs, "chunks", "transcript"), exist_ok=True)
+        os.makedirs(os.path.join(logs, "chunks", "transcript_full"), exist_ok=True)
+        os.makedirs(os.path.join(folder, "scratch"), exist_ok=True)
+        lines = []
+        t0 = now_ms()
+        for i, m in enumerate(msgs):
+            ts = now_iso(m.get("created") or t0)
+            text = (m.get("text") or "").replace("\n", " ")
+            if m.get("role") == "user":
+                lines.append(json.dumps({
+                    "step_index": i, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "status": "DONE", "created_at": ts,
+                    "content": f"<USER_REQUEST>\n {text}\n</USER_REQUEST>",
+                    "hub": HUB_TAG,
+                }, ensure_ascii=False))
+            else:
+                lines.append(json.dumps({
+                    "step_index": i, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": ts, "content": text, "hub": HUB_TAG,
+                }, ensure_ascii=False))
+        blob = "\n".join(lines) + "\n"
+        for dest in (
+            os.path.join(logs, "transcript.jsonl"),
+            os.path.join(logs, "transcript_full.jsonl"),
+            os.path.join(logs, "chunks", "transcript", "00000000.jsonl"),
+            os.path.join(logs, "chunks", "transcript_full", "00000000.jsonl"),
+        ):
+            with open(dest, "w") as f:
+                f.write(blob)
+        with open(os.path.join(folder, "custom_title.txt"), "w") as f:
+            f.write(title)
+        try:
+            db = sqlite3.connect(SUM, timeout=3)
+            db.execute(
+                "INSERT OR IGNORE INTO conversation_summaries "
+                "(conversation_id, title, preview, step_count, last_modified_time, workspace_uris, "
+                " status, source, project_id, agent_name, parent_conversation_id, nesting_depth, "
+                " battle_id, winning_conversation_id, not_fully_idle, killed, "
+                " last_user_input_time, last_user_input_step_index, app_data_dir, raw_summary, group_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    conv_id, title, (msgs[0].get("text") or title)[:80] if msgs else title,
+                    len(msgs), now_iso(), "[]", "CASCADE_RUN_STATUS_IDLE", "", "",
+                    "antigravity-cli", "", 0, "", "", 0, 0, now_iso(),
+                    max(0, len(msgs) - 1), "antigravity-cli", None, "",
+                ),
+            )
+            db.commit()
+            db.close()
+        except Exception:
+            pass
+        st["pairs"][sid] = conv_id
+        st["rev"][conv_id] = sid
+        used_agy.add(conv_id)
+        used_oc.add(sid)
+        st["oc_seq"][sid] = oc_max_seq(sid)
+        st["agy_n"][conv_id] = len(msgs)
+        print(f"created brain for OC {sid[:16]} -> {conv_id[:8]} ({title[:40]})", flush=True)
+
+    # original AGY chats -> import into OpenCode (opt-in)
+    if not IMPORT_AGY:
+        return
+    for conv_id in alive_agy:
+        if conv_id in used_agy or conv_id in st["imported"]:
+            continue
+        if agy_is_mirror(conv_id):
+            continue
+        title = agy_title(conv_id)
+        oc_id = oc_find_by_title(title) if title else None
+        if not oc_id or oc_id in used_oc:
+            msgs = agy_to_plain(agy_lines(conv_id))
+            if not msgs:
+                continue
+            oc_id = import_agy_to_opencode(conv_id, title, msgs)
+            if not oc_id or oc_id in used_oc:
+                continue
+        st["pairs"][oc_id] = conv_id
+        st["rev"][conv_id] = oc_id
+        st["imported"][conv_id] = oc_id
+        used_agy.add(conv_id)
+        used_oc.add(oc_id)
+        st["oc_seq"].setdefault(oc_id, oc_max_seq(oc_id))
+        st["agy_n"].setdefault(conv_id, len(agy_lines(conv_id)))
+        print(f"imported AGY {conv_id[:8]} -> OC {oc_id[:16]} ({title[:40]})", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# main loop
+# ---------------------------------------------------------------------------
+
+def sync_pair(st: dict, oc_id: str, agy_id: str) -> None:
+    path = agy_path(agy_id)
+    if not os.path.exists(path):
+        return
+
+    # ---- OpenCode -> AGY ----
+    if not oc_busy(oc_id):
+        last_oc = st["oc_seq"].get(oc_id)
+        if last_oc is None:
+            st["oc_seq"][oc_id] = oc_max_seq(oc_id)
+        else:
+            for m in oc_after(oc_id, last_oc):
+                if agy_append(agy_id, m["role"], m["text"], m["created"]):
+                    st["oc_seq"][oc_id] = m["seq"]
+                    st["agy_n"][agy_id] = st["agy_n"].get(agy_id, 0) + 1
+
+    # ---- AGY -> OpenCode ----
+    lines = agy_lines(agy_id)
+    n = len(lines)
+    seen = st["agy_n"].get(agy_id)
+    if seen is None:
+        st["agy_n"][agy_id] = n
+        return
+    if n <= seen:
+        return
+    model = oc_session_model(oc_id)
+    for rec in lines[seen:]:
+        if rec.get("hub") == HUB_TAG:
+            continue
+        typ = rec.get("type")
+        text = rec.get("content") or ""
+        if typ == "USER_INPUT":
+            m = USER_REQ.search(text)
+            text = m.group(1) if m else text
+            text = clean(text)
+            if text:
+                oc_append(oc_id, "user", text, parse_iso_ms(rec.get("created_at")), model)
+        elif typ == "PLANNER_RESPONSE":
+            text = (text or "").strip()
+            if text:
+                oc_append(oc_id, "assistant", text, parse_iso_ms(rec.get("created_at")), model)
+    st["agy_n"][agy_id] = n
+
+
+def acquire_lock() -> bool:
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        return True
+    except FileExistsError:
+        # stale lock?
+        try:
+            pid = int(open(LOCK).read().strip() or 0)
+        except Exception:
+            pid = 0
+        if pid and os.path.exists(f"/proc/{pid}"):
+            return False
+        try:
+            os.remove(LOCK)
+        except Exception:
+            pass
+        return acquire_lock()
+
+
+def release_lock() -> None:
+    try:
+        os.remove(LOCK)
+    except Exception:
+        pass
+
+
+def loop() -> None:
     st = load_state()
-    print("livesync started (OC -> AGY only; never writes opencode.db)", flush=True)
+    print("livesync started (two-way; complete assistant rows)", flush=True)
     while True:
         try:
-            sessions = oc_sessions()
-            for sid, title, updated in sessions:
-                title = title or sid
-                pair = st["pairs"].get(sid)
-                if not pair:
-                    msgs = oc_after(sid, st["oc_seq"].get(sid, -1))
-                    if not msgs:
-                        pair = ensure_brain(sid, title, [])
-                        st["pairs"][sid] = pair
-                        st["oc_seq"][sid] = oc_max_seq(sid)
-                        st["agy_n"][pair] = 0
-                        continue
-                    pair = ensure_brain(sid, title, msgs)
-                    st["pairs"][sid] = pair
-                    st["oc_seq"][sid] = oc_max_seq(sid)
-                    st["agy_n"][pair] = len(msgs)
-                    continue
-                # existing pair: new opencode turns -> AGY
-                msgs = oc_after(sid, st["oc_seq"].get(sid, 0))
-                for m in msgs:
-                    if agy_append(pair, m["role"], m["text"], m["created"]):
-                        st["oc_seq"][sid] = m["seq"]
-                        st["agy_n"][pair] = st["agy_n"].get(pair, 0) + 1
+            pair_new_items(st)
+            # snapshot pairs: we may add during the loop
+            for oc_id, agy_id in list(st["pairs"].items()):
+                try:
+                    sync_pair(st, oc_id, agy_id)
+                except Exception as e:
+                    print(f"pair {oc_id[:12]} error {e}", flush=True)
             save_state(st)
         except Exception as e:
+            import traceback
             print("livesync error", e, flush=True)
+            traceback.print_exc()
         time.sleep(POLL)
 
 
-def main():
+IMPORT_AGY = False  # opt-in: --import-aggy
+
+
+def main() -> None:
+    global IMPORT_AGY
     if "--repair" in sys.argv:
         n = repair_opencode_stubs()
-        print(f"repaired: removed {n} stub rows")
+        print(f"repaired: removed {n} rows")
         return
-    # always repair on startup so a crashed old writer cannot linger
-    n = repair_opencode_stubs()
-    if n:
-        print(f"startup repair: removed {n} stub rows", flush=True)
-    loop()
+    if "--import-aggy" in sys.argv:
+        IMPORT_AGY = True
+    if not acquire_lock():
+        print("another livesync is already running", flush=True)
+        return
+    try:
+        n = repair_opencode_stubs()
+        if n:
+            print(f"startup repair: removed {n} rows", flush=True)
+        loop()
+    finally:
+        release_lock()
 
 
 if __name__ == "__main__":
