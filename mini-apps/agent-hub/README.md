@@ -8,11 +8,11 @@ for custom AI providers.
 - **Shared threads** — a cross-agent conversation OpenCode, Antigravity and Claude
   Code can all append to.
 - **Handoff** — import an Antigravity or shared chat into OpenCode as a new session.
-- **Provider mirror** — a custom endpoint added here (or in one agent) is written
-  to the others: OpenCode always, Codex for OpenAI-compatible, Claude Code for
-  Anthropic-compatible.
-- **Livesync** — new turns in OpenCode appear in Antigravity and Claude Code, and
-  the other way around.
+- **Provider / model mirror** — a custom endpoint (and its models) added in one
+  agent is written to the others: OpenCode always, Codex for OpenAI-compatible,
+  Claude Code for Anthropic-compatible. Codex defaults to `glm-5.3-flashx-legal`.
+- **Livesync** — new turns in OpenCode appear in Antigravity, Claude Code and
+  Codex, and the other way around.
 
 The hub listens on `127.0.0.1:8795` because a mini app cannot reach the IDE
 server's port (AntiGem blocks the app's own local ports). The IDE server also
