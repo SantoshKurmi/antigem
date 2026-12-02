@@ -44,12 +44,16 @@ BRAIN = os.path.join(HOME, ".gemini/antigravity-cli/brain")
 SUM = os.path.join(HOME, ".gemini/antigravity-cli/conversation_summaries.db")
 STATE = os.path.join(HOME, ".local/share/agent-hub/livesync.json")
 LOCK = os.path.join(HOME, ".local/share/agent-hub/livesync.lock")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
 OC_BIN = "/data/user/0/ai.antigem/files/usr/bin/opencode"
 POLL = 2.0
 HUB_TAG = "opencode-livesync"
 SNAP_EMPTY = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 DEFAULT_PROJECT = "436c3ffa1c50b3cba369fe68ec227058458384d2"
+AGY_PROJECT = "e1bdddc2-ecaa-495d-8985-94ee07c84551"
+AGY_WS = "file:///data/user/0/com.agy/files/antigravity/proud-mendeleev"
 MODEL = {"id": "glm-5.3-flashx-legal", "providerID": "zai-coding-plan", "variant": "default"}
+CC_VERSION = "2.1.334"
 
 ANTIGEM = re.compile(r"<antigem-expansion[^>]*>[\s\S]*?</antigem-expansion>")
 USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -82,6 +86,9 @@ def load_state() -> dict:
     st.setdefault("oc_seq", {})       # oc_id -> last mirrored seq into AGY
     st.setdefault("agy_n", {})        # agy_id -> last mirrored line count into OC
     st.setdefault("imported", {})     # agy_id -> oc_id we imported
+    st.setdefault("claude", {})       # oc_id -> claude session id
+    st.setdefault("claude_n", {})     # claude session id -> line count seen
+    st.setdefault("oc_seq_cc", {})    # oc_id -> last seq mirrored into Claude
     # rebuild reverse map; drop duplicate / broken pairs
     seen_agy, seen_oc = set(), set()
     for oc_id, agy_id in list(st["pairs"].items()):
@@ -792,6 +799,7 @@ def pair_new_items(st: dict) -> None:
         used_oc.add(sid)
         st["oc_seq"][sid] = oc_max_seq(sid)
         st["agy_n"][conv_id] = len(msgs)
+        tag_agy_project(conv_id, title, len(msgs))
         print(f"created brain for OC {sid[:16]} -> {conv_id[:8]} ({title[:40]})", flush=True)
 
     # original AGY chats -> import into OpenCode (opt-in)
@@ -824,6 +832,196 @@ def pair_new_items(st: dict) -> None:
 # ---------------------------------------------------------------------------
 # main loop
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Claude Code (~/ .claude/projects/<cwd>/<session>.jsonl)
+# ---------------------------------------------------------------------------
+
+def claude_project_dir(cwd: str | None) -> str:
+    enc = (cwd or os.path.join(HOME, "projects", "dazzling-faraday")).replace("/", "-")
+    path = os.path.join(CLAUDE_PROJECTS, enc)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def claude_sid(oc_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "agent-hub/" + oc_id))
+
+
+def claude_jsonl(oc_id: str, cwd: str | None) -> str:
+    return os.path.join(claude_project_dir(cwd), claude_sid(oc_id) + ".jsonl")
+
+
+def iso_ms(ms: int | None = None) -> str:
+    ms = now_ms() if ms is None else ms
+    return time.strftime("%Y-%m-%dT%H:%M:%S.%fZ", time.gmtime(ms / 1000))[:-3] + "Z"
+
+
+def claude_append(path: str, session_id: str, role: str, text: str, created_ms: int, parent: str | None, cwd: str) -> str:
+    uid = str(uuid.uuid4())
+    msg = (
+        {"role": role, "content": text}
+        if role == "user"
+        else {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    )
+    rec = {
+        "type": role,
+        "sessionId": session_id,
+        "uuid": uid,
+        "parentUuid": parent,
+        "timestamp": iso_ms(created_ms),
+        "cwd": cwd,
+        "version": CC_VERSION,
+        "gitBranch": "master",
+        "isSidechain": False,
+        "userType": "external",
+        "message": msg,
+        "hub": HUB_TAG,
+    }
+    with open(path, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return uid
+
+
+def claude_seed(oc_id: str, title: str, cwd: str | None, msgs: list[dict]) -> str:
+    path = claude_jsonl(oc_id, cwd)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    sid = claude_sid(oc_id)
+    cwd = cwd or os.path.join(HOME, "projects", "dazzling-faraday")
+    parent = None
+    with open(path, "w") as f:
+        f.write(
+            json.dumps(
+                {
+                    "type": "summary",
+                    "summary": title or oc_id,
+                    "leafUuid": None,
+                    "sessionId": sid,
+                    "hub": HUB_TAG,
+                }
+            )
+            + "\n"
+        )
+        for m in msgs:
+            parent = claude_append(path, sid, m["role"], m["text"], m.get("created") or now_ms(), parent, cwd)
+    return path
+
+
+def claude_lines(path: str) -> list[dict]:
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def claude_all_jsonl() -> list[str]:
+    out = []
+    if not os.path.isdir(CLAUDE_PROJECTS):
+        return out
+    for root, _, files in os.walk(CLAUDE_PROJECTS):
+        for name in files:
+            if name.endswith(".jsonl"):
+                out.append(os.path.join(root, name))
+    return out
+
+
+def sync_claude(st: dict, sessions: list[tuple]) -> None:
+    """Two-way OC <-> Claude Code for every OpenCode session."""
+    session_by_id = {s[0]: s for s in sessions}
+
+    def cwd_of(sid: str) -> str:
+        db = sqlite3.connect(f"file:{OC_DB}?mode=ro", uri=True, timeout=3)
+        row = db.execute("SELECT directory FROM session_v2 WHERE id=?", (sid,)).fetchone()
+        db.close()
+        return row[0] if row and row[0] else os.path.join(HOME, "projects", "dazzling-faraday")
+
+    # OC -> Claude (and seed)
+    for sid, title, updated, model in sessions:
+        cwd = cwd_of(sid)
+        cpath = claude_jsonl(sid, cwd)
+        csid = claude_sid(sid)
+        st["claude"][sid] = csid
+        if not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
+            msgs = oc_after(sid, 0)
+            claude_seed(sid, title, cwd, msgs)
+            st["claude_n"][csid] = 1 + len(msgs)
+            st["oc_seq_cc"][sid] = oc_max_seq(sid)
+            continue
+        last_cc = st["oc_seq_cc"].get(sid)
+        if last_cc is None:
+            st["oc_seq_cc"][sid] = oc_max_seq(sid)
+        elif not oc_busy(sid):
+            parent = None
+            for rec in reversed(claude_lines(cpath)):
+                if rec.get("uuid"):
+                    parent = rec["uuid"]
+                    break
+            for m in oc_after(sid, last_cc):
+                parent = claude_append(cpath, csid, m["role"], m["text"], m["created"], parent, cwd)
+                st["oc_seq_cc"][sid] = m["seq"]
+
+    # Claude -> OpenCode
+    for path in claude_all_jsonl():
+        lines = claude_lines(path)
+        csid = next((r.get("sessionId") for r in lines if r.get("sessionId")), None)
+        if not csid:
+            continue
+        oc_id = next((oc for oc, c in st["claude"].items() if c == csid), None)
+        if not oc_id or oc_id not in session_by_id:
+            continue
+        n = len(lines)
+        seen = st["claude_n"].get(csid)
+        if seen is None:
+            st["claude_n"][csid] = n
+            continue
+        if n <= seen:
+            continue
+        model = oc_session_model(oc_id)
+        for rec in lines[seen:]:
+            if rec.get("hub") == HUB_TAG:
+                continue
+            typ = rec.get("type")
+            msg = rec.get("message") or {}
+            if typ == "user":
+                text = msg.get("content") if isinstance(msg.get("content"), str) else ""
+                if text:
+                    oc_append(oc_id, "user", clean(text), parse_iso_ms(rec.get("timestamp")), model)
+            elif typ == "assistant":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    text = "\n".join(
+                        x.get("text") or "" for x in content if isinstance(x, dict) and x.get("type") == "text"
+                    )
+                else:
+                    text = content if isinstance(content, str) else ""
+                text = (text or "").strip()
+                if text:
+                    oc_append(oc_id, "assistant", text, parse_iso_ms(rec.get("timestamp")), model)
+        st["claude_n"][csid] = n
+
+
+def tag_agy_project(conv_id: str, title: str, step_count: int = 1) -> None:
+    """Give a brain folder a project_id so the Agent Manager lists it."""
+    try:
+        db = sqlite3.connect(SUM, timeout=3)
+        db.execute(
+            "UPDATE conversation_summaries SET project_id=?, workspace_uris=?, app_data_dir='antigravity-cli' "
+            "WHERE conversation_id=? AND (project_id='' OR project_id IS NULL)",
+            (AGY_PROJECT, f'["{AGY_WS}"]', conv_id),
+        )
+        db.commit()
+        db.close()
+    except Exception:
+        pass
+
 
 def sync_pair(st: dict, oc_id: str, agy_id: str) -> None:
     path = agy_path(agy_id)
@@ -903,12 +1101,17 @@ def loop() -> None:
     while True:
         try:
             pair_new_items(st)
-            # snapshot pairs: we may add during the loop
+            sessions = oc_sessions()
             for oc_id, agy_id in list(st["pairs"].items()):
                 try:
                     sync_pair(st, oc_id, agy_id)
+                    tag_agy_project(agy_id, "")
                 except Exception as e:
                     print(f"pair {oc_id[:12]} error {e}", flush=True)
+            try:
+                sync_claude(st, sessions)
+            except Exception as e:
+                print("claude sync error", e, flush=True)
             save_state(st)
         except Exception as e:
             import traceback
