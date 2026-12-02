@@ -297,18 +297,32 @@ func (m *Manager) ImportToOpenCode(agent, id, title string) (map[string]interfac
 		return nil, fmt.Errorf("nothing to import")
 	}
 	projectID, directory := m.opencodeHome()
+	model := map[string]interface{}{
+		"id": "glm-5.3-flashx-legal", "providerID": "zai-coding-plan", "variant": "default",
+	}
+	snapshot := map[string]interface{}{
+		"start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+		"end":   "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+		"files": []interface{}{},
+	}
+	permissions := []map[string]interface{}{
+		{"action": "*", "resource": "*", "effect": "allow"},
+	}
 	payload := map[string]interface{}{
 		"info": map[string]interface{}{
-			"id":        "ses_" + shortHash("imp" + id + fmt.Sprint(nowMillis())),
+			"id":        "ses_" + shortHash("agy"+id),
 			"projectID": projectID,
+			"model":     model,
 			"cost":      0,
 			"tokens": map[string]interface{}{
 				"input": 0, "output": 0, "reasoning": 0,
 				"cache": map[string]int{"read": 0, "write": 0},
 			},
-			"time":      map[string]interface{}{"created": nowMillis(), "updated": nowMillis()},
-			"title":     title,
-			"location":  map[string]interface{}{"directory": directory},
+			"outcome":     "succeeded",
+			"time":        map[string]interface{}{"created": nowMillis(), "updated": nowMillis()},
+			"title":       title,
+			"permissions": permissions,
+			"location":    map[string]interface{}{"directory": directory},
 		},
 		"messages": []map[string]interface{}{},
 	}
@@ -318,18 +332,22 @@ func (m *Manager) ImportToOpenCode(agent, id, title string) (map[string]interfac
 		if created == 0 {
 			created = nowMillis() - int64(len(msgs)-i)*1000
 		}
-		mid := "msg_imp_" + shortHash(fmt.Sprint(i, nowMillis()))
+		mid := "msg_agy_" + shortHash(fmt.Sprint(i, id))
 		if msg.Role == "user" {
 			ms = append(ms, map[string]interface{}{
 				"id": mid, "time": map[string]int64{"created": created},
-				"text": msg.Text, "type": "user",
+				"text": msg.Text, "files": []interface{}{}, "type": "user",
 			})
 		} else {
 			ms = append(ms, map[string]interface{}{
-				"id": mid, "time": map[string]int64{"created": created},
-				"type": "assistant", "agent": "build",
+				"id": mid,
+				"time": map[string]interface{}{
+					"created": created, "firstToken": created, "streamed": created, "completed": created,
+				},
+				"type": "assistant", "agent": "build", "model": model,
 				"content": []map[string]interface{}{{"type": "text", "text": msg.Text}},
-				"finish":  "stop", "cost": 0,
+				"snapshot": snapshot,
+				"finish":  "stop", "rawFinish": "stop", "cost": 0,
 				"tokens": map[string]interface{}{
 					"input": 0, "output": 0, "reasoning": 0,
 					"cache": map[string]int{"read": 0, "write": 0},
@@ -337,6 +355,11 @@ func (m *Manager) ImportToOpenCode(agent, id, title string) (map[string]interfac
 			})
 		}
 	}
+	ms = append(ms, map[string]interface{}{
+		"id": "msg_agy_idle_" + shortHash(id),
+		"time": map[string]interface{}{"created": nowMillis()},
+		"type": "idle", "outcome": "succeeded",
+	})
 	payload["messages"] = ms
 	tmp := filepath.Join(m.root(), fmt.Sprintf("import-%d.json", nowMillis()))
 	if err := writeJSONFile(tmp, payload); err != nil {
